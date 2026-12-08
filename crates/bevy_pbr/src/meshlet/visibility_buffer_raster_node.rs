@@ -17,7 +17,7 @@ use bevy_render::{
 
 ///
 /// Rasterize meshlets into a depth buffer, and optional visibility buffer + material depth buffer for shading passes.
-// TODO: Reuse compute/render passes between logical passes where possible, as they're expensive
+// TODO: Each BVH level of the first culling pass still needs its own compute pass, see `cull_and_raster`
 pub fn meshlet_visibility_buffer_raster(
     world: &World,
     view: ViewQuery<(
@@ -89,81 +89,33 @@ pub fn meshlet_visibility_buffer_raster(
         0,
         None,
     );
+    resource_manager.reset_view_buffers(ctx.command_encoder(), meshlet_view_resources);
 
-    clear_visibility_buffer_pass(
-        &mut ctx,
-        &meshlet_view_bind_groups.clear_visibility_buffer,
-        clear_visibility_buffer_pipeline,
-        meshlet_view_resources.view_size,
-    );
+    let pipelines = ViewPipelines {
+        clear_visibility_buffer: clear_visibility_buffer_pipeline,
+        first_instance_cull: first_instance_cull_pipeline,
+        second_instance_cull: second_instance_cull_pipeline,
+        first_bvh_cull: first_bvh_cull_pipeline,
+        second_bvh_cull: second_bvh_cull_pipeline,
+        first_meshlet_cull: first_meshlet_cull_pipeline,
+        second_meshlet_cull: second_meshlet_cull_pipeline,
+        downsample_depth_first: downsample_depth_first_pipeline,
+        downsample_depth_second: downsample_depth_second_pipeline,
+        software_raster: visibility_buffer_software_raster_pipeline,
+        hardware_raster: visibility_buffer_hardware_raster_pipeline,
+        fill_counts: fill_counts_pipeline,
+        remap_1d_to_2d_dispatch: remap_1d_to_2d_dispatch_pipeline,
+    };
 
-    ctx.command_encoder().push_debug_group("meshlet_first_pass");
-    first_cull(
-        &mut ctx,
-        meshlet_view_bind_groups,
-        meshlet_view_resources,
-        view_offset,
-        previous_view_offset,
-        first_instance_cull_pipeline,
-        first_bvh_cull_pipeline,
-        first_meshlet_cull_pipeline,
-        remap_1d_to_2d_dispatch_pipeline,
-    );
-    raster_pass(
-        true,
-        &mut ctx,
-        &meshlet_view_resources.visibility_buffer_software_raster_indirect_args,
-        &meshlet_view_resources.visibility_buffer_hardware_raster_indirect_args,
-        &meshlet_view_resources.dummy_render_target.default_view,
-        meshlet_view_bind_groups,
-        view_offset,
-        visibility_buffer_software_raster_pipeline,
-        visibility_buffer_hardware_raster_pipeline,
-        fill_counts_pipeline,
-        Some(camera),
-        meshlet_view_resources.rightmost_slot,
-    );
-    ctx.command_encoder().pop_debug_group();
-
-    meshlet_view_resources
-        .depth_pyramid
-        .downsample_depth_with_ctx(
-            "downsample_depth",
-            &mut ctx,
-            &meshlet_view_bind_groups.downsample_depth,
-            downsample_depth_first_pipeline,
-            downsample_depth_second_pipeline,
-        );
-
-    ctx.command_encoder()
-        .push_debug_group("meshlet_second_pass");
-    second_cull(
+    cull_and_raster(
         &mut ctx,
         meshlet_view_bind_groups,
         meshlet_view_resources,
         view_offset,
         previous_view_offset,
-        second_instance_cull_pipeline,
-        second_bvh_cull_pipeline,
-        second_meshlet_cull_pipeline,
-        remap_1d_to_2d_dispatch_pipeline,
-    );
-    raster_pass(
-        false,
-        &mut ctx,
-        &meshlet_view_resources.visibility_buffer_software_raster_indirect_args,
-        &meshlet_view_resources.visibility_buffer_hardware_raster_indirect_args,
-        &meshlet_view_resources.dummy_render_target.default_view,
-        meshlet_view_bind_groups,
-        view_offset,
-        visibility_buffer_software_raster_pipeline,
-        visibility_buffer_hardware_raster_pipeline,
-        fill_counts_pipeline,
+        &pipelines,
         Some(camera),
-        meshlet_view_resources.rightmost_slot,
     );
-    ctx.command_encoder().pop_debug_group();
-
     resolve_depth(
         &mut ctx,
         view_depth.get_attachment(StoreOp::Store),
@@ -178,15 +130,6 @@ pub fn meshlet_visibility_buffer_raster(
         resolve_material_depth_pipeline,
         camera,
     );
-    meshlet_view_resources
-        .depth_pyramid
-        .downsample_depth_with_ctx(
-            "downsample_depth",
-            &mut ctx,
-            &meshlet_view_bind_groups.downsample_depth,
-            downsample_depth_first_pipeline,
-            downsample_depth_second_pipeline,
-        );
     ctx.command_encoder().pop_debug_group();
     time_span.end(ctx.command_encoder());
 
@@ -199,12 +142,18 @@ pub fn meshlet_visibility_buffer_raster(
         meshlet_view_resources,
     ) in view_light_query.iter()
     {
-        let shadow_visibility_buffer_hardware_raster_pipeline =
-            if let LightEntity::Directional { .. } = light_type {
+        let shadow_view_pipelines = ViewPipelines {
+            clear_visibility_buffer: clear_visibility_buffer_shadow_view_pipeline,
+            downsample_depth_first: downsample_depth_first_shadow_view_pipeline,
+            downsample_depth_second: downsample_depth_second_shadow_view_pipeline,
+            software_raster: visibility_buffer_software_raster_shadow_view_pipeline,
+            hardware_raster: if let LightEntity::Directional { .. } = light_type {
                 visibility_buffer_hardware_raster_shadow_view_unclipped_pipeline
             } else {
                 visibility_buffer_hardware_raster_shadow_view_pipeline
-            };
+            },
+            ..pipelines
+        };
 
         ctx.command_encoder().push_debug_group(&format!(
             "meshlet_visibility_buffer_raster: {}",
@@ -213,80 +162,17 @@ pub fn meshlet_visibility_buffer_raster(
         let time_span_shadow =
             diagnostics.time_span(ctx.command_encoder(), shadow_view.pass_name.clone());
 
-        clear_visibility_buffer_pass(
-            &mut ctx,
-            &meshlet_view_bind_groups.clear_visibility_buffer,
-            clear_visibility_buffer_shadow_view_pipeline,
-            meshlet_view_resources.view_size,
-        );
+        resource_manager.reset_view_buffers(ctx.command_encoder(), meshlet_view_resources);
 
-        ctx.command_encoder().push_debug_group("meshlet_first_pass");
-        first_cull(
+        cull_and_raster(
             &mut ctx,
             meshlet_view_bind_groups,
             meshlet_view_resources,
             view_offset,
             previous_view_offset,
-            first_instance_cull_pipeline,
-            first_bvh_cull_pipeline,
-            first_meshlet_cull_pipeline,
-            remap_1d_to_2d_dispatch_pipeline,
-        );
-        raster_pass(
-            true,
-            &mut ctx,
-            &meshlet_view_resources.visibility_buffer_software_raster_indirect_args,
-            &meshlet_view_resources.visibility_buffer_hardware_raster_indirect_args,
-            &meshlet_view_resources.dummy_render_target.default_view,
-            meshlet_view_bind_groups,
-            view_offset,
-            visibility_buffer_software_raster_shadow_view_pipeline,
-            shadow_visibility_buffer_hardware_raster_pipeline,
-            fill_counts_pipeline,
+            &shadow_view_pipelines,
             None,
-            meshlet_view_resources.rightmost_slot,
         );
-        ctx.command_encoder().pop_debug_group();
-
-        meshlet_view_resources
-            .depth_pyramid
-            .downsample_depth_with_ctx(
-                "downsample_depth",
-                &mut ctx,
-                &meshlet_view_bind_groups.downsample_depth,
-                downsample_depth_first_shadow_view_pipeline,
-                downsample_depth_second_shadow_view_pipeline,
-            );
-
-        ctx.command_encoder()
-            .push_debug_group("meshlet_second_pass");
-        second_cull(
-            &mut ctx,
-            meshlet_view_bind_groups,
-            meshlet_view_resources,
-            view_offset,
-            previous_view_offset,
-            second_instance_cull_pipeline,
-            second_bvh_cull_pipeline,
-            second_meshlet_cull_pipeline,
-            remap_1d_to_2d_dispatch_pipeline,
-        );
-        raster_pass(
-            false,
-            &mut ctx,
-            &meshlet_view_resources.visibility_buffer_software_raster_indirect_args,
-            &meshlet_view_resources.visibility_buffer_hardware_raster_indirect_args,
-            &meshlet_view_resources.dummy_render_target.default_view,
-            meshlet_view_bind_groups,
-            view_offset,
-            visibility_buffer_software_raster_shadow_view_pipeline,
-            shadow_visibility_buffer_hardware_raster_pipeline,
-            fill_counts_pipeline,
-            None,
-            meshlet_view_resources.rightmost_slot,
-        );
-        ctx.command_encoder().pop_debug_group();
-
         resolve_depth(
             &mut ctx,
             shadow_view.depth_attachment.get_attachment(StoreOp::Store),
@@ -294,212 +180,252 @@ pub fn meshlet_visibility_buffer_raster(
             resolve_depth_shadow_view_pipeline,
             camera,
         );
-        meshlet_view_resources
-            .depth_pyramid
-            .downsample_depth_with_ctx(
-                "downsample_depth",
-                &mut ctx,
-                &meshlet_view_bind_groups.downsample_depth,
-                downsample_depth_first_shadow_view_pipeline,
-                downsample_depth_second_shadow_view_pipeline,
-            );
         ctx.command_encoder().pop_debug_group();
         time_span_shadow.end(ctx.command_encoder());
     }
 }
 
-// TODO: Replace this with vkCmdClearColorImage once wgpu supports it
-fn clear_visibility_buffer_pass(
+/// The pipelines used to cull and rasterize meshlets for a single view.
+#[derive(Clone, Copy)]
+struct ViewPipelines<'a> {
+    clear_visibility_buffer: &'a ComputePipeline,
+    first_instance_cull: &'a ComputePipeline,
+    second_instance_cull: &'a ComputePipeline,
+    first_bvh_cull: &'a ComputePipeline,
+    second_bvh_cull: &'a ComputePipeline,
+    first_meshlet_cull: &'a ComputePipeline,
+    second_meshlet_cull: &'a ComputePipeline,
+    downsample_depth_first: &'a ComputePipeline,
+    downsample_depth_second: &'a ComputePipeline,
+    software_raster: &'a ComputePipeline,
+    hardware_raster: &'a RenderPipeline,
+    fill_counts: &'a ComputePipeline,
+    remap_1d_to_2d_dispatch: Option<&'a ComputePipeline>,
+}
+
+/// Two-pass occlusion culls and rasterizes meshlets into a view's visibility buffer, and then
+/// builds the view's depth pyramid from it.
+///
+/// Beginning a pass is expensive, so consecutive compute dispatches share a compute pass. A new
+/// pass is only begun where something forces it: a render pass, or a command that can't be
+/// encoded inside of a pass.
+fn cull_and_raster(
     ctx: &mut RenderContext,
+    bind_groups: &MeshletViewBindGroups,
+    resources: &MeshletViewResources,
+    view_offset: &ViewUniformOffset,
+    previous_view_offset: &PreviousViewUniformOffset,
+    pipelines: &ViewPipelines,
+    camera: Option<&ExtractedCamera>,
+) {
+    let rightmost_slot = resources.rightmost_slot;
+
+    // First pass: cull using the previous frame's depth pyramid, and rasterize what's left.
+    let mut pass = begin_compute_pass(ctx, "meshlet_first_cull");
+    clear_visibility_buffer(
+        &mut pass,
+        &bind_groups.clear_visibility_buffer,
+        pipelines.clear_visibility_buffer,
+        resources.view_size,
+    );
+
+    set_cull_state(
+        &mut pass,
+        &bind_groups.first_instance_cull,
+        view_offset,
+        previous_view_offset,
+        pipelines.first_instance_cull,
+        &[resources.scene_instance_count],
+    );
+    pass.dispatch_workgroups(resources.scene_instance_count.div_ceil(128), 1, 1);
+
+    let mut ping = true;
+    for _ in 0..resources.max_bvh_depth {
+        set_cull_state(
+            &mut pass,
+            if ping {
+                &bind_groups.first_bvh_cull_ping
+            } else {
+                &bind_groups.first_bvh_cull_pong
+            },
+            view_offset,
+            previous_view_offset,
+            pipelines.first_bvh_cull,
+            &[ping as u32, rightmost_slot],
+        );
+        pass.dispatch_workgroups_indirect(
+            if ping {
+                &resources.first_bvh_cull_dispatch_front
+            } else {
+                &resources.first_bvh_cull_dispatch_back
+            },
+            0,
+        );
+
+        // The queue that was just read from is written to by the BVH level after next, so its count
+        // needs clearing first. Buffers can't be cleared inside of a pass, hence the pass per level.
+        drop(pass);
+        ctx.command_encoder().clear_buffer(
+            if ping {
+                &resources.first_bvh_cull_count_front
+            } else {
+                &resources.first_bvh_cull_count_back
+            },
+            0,
+            Some(4),
+        );
+        ctx.command_encoder().clear_buffer(
+            if ping {
+                &resources.first_bvh_cull_dispatch_front
+            } else {
+                &resources.first_bvh_cull_dispatch_back
+            },
+            0,
+            Some(4),
+        );
+        ping.toggle();
+        pass = begin_compute_pass(ctx, "meshlet_first_cull");
+    }
+
+    set_cull_state(
+        &mut pass,
+        &bind_groups.first_meshlet_cull,
+        view_offset,
+        previous_view_offset,
+        pipelines.first_meshlet_cull,
+        &[rightmost_slot],
+    );
+    pass.dispatch_workgroups_indirect(&resources.front_meshlet_cull_dispatch, 0);
+    remap_1d_to_2d(
+        &mut pass,
+        pipelines.remap_1d_to_2d_dispatch,
+        bind_groups.remap_1d_to_2d_dispatch.as_ref(),
+    );
+    software_raster(&mut pass, bind_groups, resources, view_offset, pipelines);
+    drop(pass);
+    hardware_raster(
+        ctx,
+        true,
+        bind_groups,
+        resources,
+        view_offset,
+        pipelines,
+        camera,
+    );
+
+    // Second pass: build a depth pyramid from what was just rasterized, and use it to re-test
+    // everything that the first pass culled as occluded.
+    let mut pass = begin_compute_pass(ctx, "meshlet_second_cull");
+    fill_counts(&mut pass, bind_groups, pipelines);
+    resources.depth_pyramid.downsample_depth_with_pass(
+        &mut pass,
+        &bind_groups.downsample_depth,
+        pipelines.downsample_depth_first,
+        pipelines.downsample_depth_second,
+    );
+
+    set_cull_state(
+        &mut pass,
+        &bind_groups.second_instance_cull,
+        view_offset,
+        previous_view_offset,
+        pipelines.second_instance_cull,
+        &[resources.scene_instance_count],
+    );
+    pass.dispatch_workgroups_indirect(&resources.second_pass_dispatch, 0);
+
+    let mut ping = true;
+    for _ in 0..resources.max_bvh_depth {
+        set_cull_state(
+            &mut pass,
+            if ping {
+                &bind_groups.second_bvh_cull_ping
+            } else {
+                &bind_groups.second_bvh_cull_pong
+            },
+            view_offset,
+            previous_view_offset,
+            pipelines.second_bvh_cull,
+            &[ping as u32, rightmost_slot],
+        );
+        pass.dispatch_workgroups_indirect(
+            if ping {
+                &resources.second_bvh_cull_dispatch_front
+            } else {
+                &resources.second_bvh_cull_dispatch_back
+            },
+            0,
+        );
+        ping.toggle();
+    }
+
+    set_cull_state(
+        &mut pass,
+        &bind_groups.second_meshlet_cull,
+        view_offset,
+        previous_view_offset,
+        pipelines.second_meshlet_cull,
+        &[rightmost_slot],
+    );
+    pass.dispatch_workgroups_indirect(&resources.back_meshlet_cull_dispatch, 0);
+    remap_1d_to_2d(
+        &mut pass,
+        pipelines.remap_1d_to_2d_dispatch,
+        bind_groups.remap_1d_to_2d_dispatch.as_ref(),
+    );
+    software_raster(&mut pass, bind_groups, resources, view_offset, pipelines);
+    drop(pass);
+    hardware_raster(
+        ctx,
+        false,
+        bind_groups,
+        resources,
+        view_offset,
+        pipelines,
+        camera,
+    );
+
+    // Build the depth pyramid that the next frame's first pass culls against.
+    let mut pass = begin_compute_pass(ctx, "meshlet_downsample_depth");
+    fill_counts(&mut pass, bind_groups, pipelines);
+    resources.depth_pyramid.downsample_depth_with_pass(
+        &mut pass,
+        &bind_groups.downsample_depth,
+        pipelines.downsample_depth_first,
+        pipelines.downsample_depth_second,
+    );
+}
+
+fn begin_compute_pass<'a>(ctx: &'a mut RenderContext, label: &'static str) -> ComputePass<'a> {
+    ctx.command_encoder()
+        .begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        })
+}
+
+// TODO: Replace this with vkCmdClearColorImage once wgpu supports it
+fn clear_visibility_buffer(
+    pass: &mut ComputePass,
     clear_visibility_buffer_bind_group: &BindGroup,
     clear_visibility_buffer_pipeline: &ComputePipeline,
     view_size: UVec2,
 ) {
-    let command_encoder = ctx.command_encoder();
-    let mut clear_visibility_buffer_pass =
-        command_encoder.begin_compute_pass(&ComputePassDescriptor {
-            label: Some("clear_visibility_buffer"),
-            timestamp_writes: None,
-        });
-    clear_visibility_buffer_pass.set_pipeline(clear_visibility_buffer_pipeline);
-    clear_visibility_buffer_pass.set_immediates(0, bytemuck::bytes_of(&view_size));
-    clear_visibility_buffer_pass.set_bind_group(0, clear_visibility_buffer_bind_group, &[]);
-    clear_visibility_buffer_pass.dispatch_workgroups(
-        view_size.x.div_ceil(16),
-        view_size.y.div_ceil(16),
-        1,
-    );
+    pass.set_pipeline(clear_visibility_buffer_pipeline);
+    pass.set_immediates(0, bytemuck::bytes_of(&view_size));
+    pass.set_bind_group(0, clear_visibility_buffer_bind_group, &[]);
+    pass.dispatch_workgroups(view_size.x.div_ceil(16), view_size.y.div_ceil(16), 1);
 }
 
-fn first_cull(
-    ctx: &mut RenderContext,
-    meshlet_view_bind_groups: &MeshletViewBindGroups,
-    meshlet_view_resources: &MeshletViewResources,
+/// Sets the pipeline, bind group, and immediates for dispatching one of the culling pipelines.
+fn set_cull_state(
+    pass: &mut ComputePass,
+    bind_group: &BindGroup,
     view_offset: &ViewUniformOffset,
     previous_view_offset: &PreviousViewUniformOffset,
-    first_instance_cull_pipeline: &ComputePipeline,
-    first_bvh_cull_pipeline: &ComputePipeline,
-    first_meshlet_cull_pipeline: &ComputePipeline,
-    remap_1d_to_2d_pipeline: Option<&ComputePipeline>,
-) {
-    let workgroups = meshlet_view_resources.scene_instance_count.div_ceil(128);
-    cull_pass(
-        "meshlet_first_instance_cull",
-        ctx,
-        &meshlet_view_bind_groups.first_instance_cull,
-        view_offset,
-        previous_view_offset,
-        first_instance_cull_pipeline,
-        &[meshlet_view_resources.scene_instance_count],
-    )
-    .dispatch_workgroups(workgroups, 1, 1);
-
-    ctx.command_encoder()
-        .push_debug_group("meshlet_first_bvh_cull");
-    let mut ping = true;
-    for _ in 0..meshlet_view_resources.max_bvh_depth {
-        cull_pass(
-            "meshlet_first_bvh_cull_dispatch",
-            ctx,
-            if ping {
-                &meshlet_view_bind_groups.first_bvh_cull_ping
-            } else {
-                &meshlet_view_bind_groups.first_bvh_cull_pong
-            },
-            view_offset,
-            previous_view_offset,
-            first_bvh_cull_pipeline,
-            &[ping as u32, meshlet_view_resources.rightmost_slot],
-        )
-        .dispatch_workgroups_indirect(
-            if ping {
-                &meshlet_view_resources.first_bvh_cull_dispatch_front
-            } else {
-                &meshlet_view_resources.first_bvh_cull_dispatch_back
-            },
-            0,
-        );
-        ctx.command_encoder().clear_buffer(
-            if ping {
-                &meshlet_view_resources.first_bvh_cull_count_front
-            } else {
-                &meshlet_view_resources.first_bvh_cull_count_back
-            },
-            0,
-            Some(4),
-        );
-        ctx.command_encoder().clear_buffer(
-            if ping {
-                &meshlet_view_resources.first_bvh_cull_dispatch_front
-            } else {
-                &meshlet_view_resources.first_bvh_cull_dispatch_back
-            },
-            0,
-            Some(4),
-        );
-        ping.toggle();
-    }
-    ctx.command_encoder().pop_debug_group();
-
-    let mut pass = cull_pass(
-        "meshlet_first_meshlet_cull",
-        ctx,
-        &meshlet_view_bind_groups.first_meshlet_cull,
-        view_offset,
-        previous_view_offset,
-        first_meshlet_cull_pipeline,
-        &[meshlet_view_resources.rightmost_slot],
-    );
-    pass.dispatch_workgroups_indirect(&meshlet_view_resources.front_meshlet_cull_dispatch, 0);
-    remap_1d_to_2d(
-        pass,
-        remap_1d_to_2d_pipeline,
-        meshlet_view_bind_groups.remap_1d_to_2d_dispatch.as_ref(),
-    );
-}
-
-fn second_cull(
-    ctx: &mut RenderContext,
-    meshlet_view_bind_groups: &MeshletViewBindGroups,
-    meshlet_view_resources: &MeshletViewResources,
-    view_offset: &ViewUniformOffset,
-    previous_view_offset: &PreviousViewUniformOffset,
-    second_instance_cull_pipeline: &ComputePipeline,
-    second_bvh_cull_pipeline: &ComputePipeline,
-    second_meshlet_cull_pipeline: &ComputePipeline,
-    remap_1d_to_2d_pipeline: Option<&ComputePipeline>,
-) {
-    cull_pass(
-        "meshlet_second_instance_cull",
-        ctx,
-        &meshlet_view_bind_groups.second_instance_cull,
-        view_offset,
-        previous_view_offset,
-        second_instance_cull_pipeline,
-        &[meshlet_view_resources.scene_instance_count],
-    )
-    .dispatch_workgroups_indirect(&meshlet_view_resources.second_pass_dispatch, 0);
-
-    ctx.command_encoder()
-        .push_debug_group("meshlet_second_bvh_cull");
-    let mut ping = true;
-    for _ in 0..meshlet_view_resources.max_bvh_depth {
-        cull_pass(
-            "meshlet_second_bvh_cull_dispatch",
-            ctx,
-            if ping {
-                &meshlet_view_bind_groups.second_bvh_cull_ping
-            } else {
-                &meshlet_view_bind_groups.second_bvh_cull_pong
-            },
-            view_offset,
-            previous_view_offset,
-            second_bvh_cull_pipeline,
-            &[ping as u32, meshlet_view_resources.rightmost_slot],
-        )
-        .dispatch_workgroups_indirect(
-            if ping {
-                &meshlet_view_resources.second_bvh_cull_dispatch_front
-            } else {
-                &meshlet_view_resources.second_bvh_cull_dispatch_back
-            },
-            0,
-        );
-        ping.toggle();
-    }
-    ctx.command_encoder().pop_debug_group();
-
-    let mut pass = cull_pass(
-        "meshlet_second_meshlet_cull",
-        ctx,
-        &meshlet_view_bind_groups.second_meshlet_cull,
-        view_offset,
-        previous_view_offset,
-        second_meshlet_cull_pipeline,
-        &[meshlet_view_resources.rightmost_slot],
-    );
-    pass.dispatch_workgroups_indirect(&meshlet_view_resources.back_meshlet_cull_dispatch, 0);
-    remap_1d_to_2d(
-        pass,
-        remap_1d_to_2d_pipeline,
-        meshlet_view_bind_groups.remap_1d_to_2d_dispatch.as_ref(),
-    );
-}
-
-fn cull_pass<'a>(
-    label: &'static str,
-    ctx: &'a mut RenderContext,
-    bind_group: &'a BindGroup,
-    view_offset: &'a ViewUniformOffset,
-    previous_view_offset: &'a PreviousViewUniformOffset,
-    pipeline: &'a ComputePipeline,
+    pipeline: &ComputePipeline,
     immediates: &[u32],
-) -> ComputePass<'a> {
-    let command_encoder = ctx.command_encoder();
-    let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-        label: Some(label),
-        timestamp_writes: None,
-    });
+) {
     pass.set_pipeline(pipeline);
     pass.set_bind_group(
         0,
@@ -507,11 +433,10 @@ fn cull_pass<'a>(
         &[view_offset.offset, previous_view_offset.offset],
     );
     pass.set_immediates(0, bytemuck::cast_slice(immediates));
-    pass
 }
 
 fn remap_1d_to_2d(
-    mut pass: ComputePass,
+    pass: &mut ComputePass,
     pipeline: Option<&ComputePipeline>,
     bind_group: Option<&BindGroup>,
 ) {
@@ -522,39 +447,34 @@ fn remap_1d_to_2d(
     }
 }
 
-fn raster_pass(
-    first_pass: bool,
-    ctx: &mut RenderContext,
-    visibility_buffer_software_raster_indirect_args: &Buffer,
-    visibility_buffer_hardware_raster_indirect_args: &Buffer,
-    dummy_render_target: &TextureView,
-    meshlet_view_bind_groups: &MeshletViewBindGroups,
+fn software_raster(
+    pass: &mut ComputePass,
+    bind_groups: &MeshletViewBindGroups,
+    resources: &MeshletViewResources,
     view_offset: &ViewUniformOffset,
-    visibility_buffer_software_raster_pipeline: &ComputePipeline,
-    visibility_buffer_hardware_raster_pipeline: &RenderPipeline,
-    fill_counts_pipeline: &ComputePipeline,
-    camera: Option<&ExtractedCamera>,
-    raster_cluster_rightmost_slot: u32,
+    pipelines: &ViewPipelines,
 ) {
-    let mut software_pass = ctx
-        .command_encoder()
-        .begin_compute_pass(&ComputePassDescriptor {
-            label: Some(if first_pass {
-                "raster_software_first"
-            } else {
-                "raster_software_second"
-            }),
-            timestamp_writes: None,
-        });
-    software_pass.set_pipeline(visibility_buffer_software_raster_pipeline);
-    software_pass.set_bind_group(
+    pass.set_pipeline(pipelines.software_raster);
+    pass.set_bind_group(
         0,
-        &meshlet_view_bind_groups.visibility_buffer_raster,
+        &bind_groups.visibility_buffer_raster,
         &[view_offset.offset],
     );
-    software_pass.dispatch_workgroups_indirect(visibility_buffer_software_raster_indirect_args, 0);
-    drop(software_pass);
+    pass.dispatch_workgroups_indirect(
+        &resources.visibility_buffer_software_raster_indirect_args,
+        0,
+    );
+}
 
+fn hardware_raster(
+    ctx: &mut RenderContext,
+    first_pass: bool,
+    bind_groups: &MeshletViewBindGroups,
+    resources: &MeshletViewResources,
+    view_offset: &ViewUniformOffset,
+    pipelines: &ViewPipelines,
+    camera: Option<&ExtractedCamera>,
+) {
     let mut hardware_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(if first_pass {
             "raster_hardware_first"
@@ -562,7 +482,7 @@ fn raster_pass(
             "raster_hardware_second"
         }),
         color_attachments: &[Some(RenderPassColorAttachment {
-            view: dummy_render_target,
+            view: &resources.dummy_render_target.default_view,
             depth_slice: None,
             resolve_target: None,
             ops: Operations {
@@ -578,25 +498,29 @@ fn raster_pass(
     if let Some(viewport) = camera.and_then(|camera| camera.viewport.as_ref()) {
         hardware_pass.set_camera_viewport(viewport);
     }
-    hardware_pass.set_render_pipeline(visibility_buffer_hardware_raster_pipeline);
-    hardware_pass.set_immediates(0, &raster_cluster_rightmost_slot.to_le_bytes());
+    hardware_pass.set_render_pipeline(pipelines.hardware_raster);
+    hardware_pass.set_immediates(0, &resources.rightmost_slot.to_le_bytes());
     hardware_pass.set_bind_group(
         0,
-        &meshlet_view_bind_groups.visibility_buffer_raster,
+        &bind_groups.visibility_buffer_raster,
         &[view_offset.offset],
     );
-    hardware_pass.draw_indirect(visibility_buffer_hardware_raster_indirect_args, 0);
-    drop(hardware_pass);
+    hardware_pass.draw_indirect(
+        &resources.visibility_buffer_hardware_raster_indirect_args,
+        0,
+    );
+}
 
-    let mut fill_counts_pass = ctx
-        .command_encoder()
-        .begin_compute_pass(&ComputePassDescriptor {
-            label: Some("fill_counts"),
-            timestamp_writes: None,
-        });
-    fill_counts_pass.set_pipeline(fill_counts_pipeline);
-    fill_counts_pass.set_bind_group(0, &meshlet_view_bind_groups.fill_counts, &[]);
-    fill_counts_pass.dispatch_workgroups(1, 1, 1);
+/// Accumulates the counts of clusters that were just rasterized, and resets them for the next
+/// time the view is culled.
+fn fill_counts(
+    pass: &mut ComputePass,
+    bind_groups: &MeshletViewBindGroups,
+    pipelines: &ViewPipelines,
+) {
+    pass.set_pipeline(pipelines.fill_counts);
+    pass.set_bind_group(0, &bind_groups.fill_counts, &[]);
+    pass.dispatch_workgroups(1, 1, 1);
 }
 
 fn resolve_depth(

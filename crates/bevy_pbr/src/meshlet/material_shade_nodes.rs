@@ -4,7 +4,6 @@ use super::{
         MeshletViewMaterialsPrepass,
     },
     resource_manager::{MeshletViewBindGroups, MeshletViewResources},
-    InstanceManager,
 };
 use crate::{MeshViewBindGroup, PrepassViewBindGroup};
 use bevy_camera::MainPassResolutionOverride;
@@ -36,7 +35,6 @@ pub fn meshlet_main_opaque_pass(
         &MeshletViewBindGroups,
         &MeshletViewResources,
     )>,
-    instance_manager: Res<InstanceManager>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
@@ -97,10 +95,7 @@ pub fn meshlet_main_opaque_pass(
 
     // 1 fullscreen triangle draw per material
     for (material_id, material_pipeline_id, material_bind_group) in meshlet_view_materials.iter() {
-        if instance_manager.material_present_in_scene(material_id)
-            && let Some(material_pipeline) =
-                pipeline_cache.get_render_pipeline(*material_pipeline_id)
-        {
+        if let Some(material_pipeline) = pipeline_cache.get_render_pipeline(*material_pipeline_id) {
             let x = *material_id * 3;
             render_pass.set_render_pipeline(material_pipeline);
             render_pass.set_bind_group(3, material_bind_group, &[]);
@@ -125,7 +120,6 @@ pub fn meshlet_prepass(
         &MeshletViewResources,
     )>,
     prepass_view_bind_group: Res<PrepassViewBindGroup>,
-    instance_manager: Res<InstanceManager>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
@@ -214,10 +208,7 @@ pub fn meshlet_prepass(
 
     // 1 fullscreen triangle draw per material
     for (material_id, material_pipeline_id, material_bind_group) in meshlet_view_materials.iter() {
-        if instance_manager.material_present_in_scene(material_id)
-            && let Some(material_pipeline) =
-                pipeline_cache.get_render_pipeline(*material_pipeline_id)
-        {
+        if let Some(material_pipeline) = pipeline_cache.get_render_pipeline(*material_pipeline_id) {
             let x = *material_id * 3;
             render_pass.set_render_pipeline(material_pipeline);
             render_pass.set_bind_group(2, material_bind_group, &[]);
@@ -242,7 +233,6 @@ pub fn meshlet_deferred_gbuffer_prepass(
         &MeshletViewResources,
     )>,
     prepass_view_bind_group: Res<PrepassViewBindGroup>,
-    instance_manager: Res<InstanceManager>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
@@ -336,10 +326,7 @@ pub fn meshlet_deferred_gbuffer_prepass(
 
     // 1 fullscreen triangle draw per material
     for (material_id, material_pipeline_id, material_bind_group) in meshlet_view_materials.iter() {
-        if instance_manager.material_present_in_scene(material_id)
-            && let Some(material_pipeline) =
-                pipeline_cache.get_render_pipeline(*material_pipeline_id)
-        {
+        if let Some(material_pipeline) = pipeline_cache.get_render_pipeline(*material_pipeline_id) {
             let x = *material_id * 3;
             render_pass.set_render_pipeline(material_pipeline);
             render_pass.set_bind_group(2, material_bind_group, &[]);

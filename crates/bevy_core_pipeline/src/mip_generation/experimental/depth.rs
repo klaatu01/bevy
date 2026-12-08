@@ -29,8 +29,8 @@ use bevy_render::{
     render_resource::{
         binding_types::{sampler, texture_2d, texture_2d_multisampled, texture_storage_2d},
         BindGroup, BindGroupEntries, BindGroupLayout, BindGroupLayoutDescriptor,
-        BindGroupLayoutEntries, CachedComputePipelineId, ComputePassDescriptor, ComputePipeline,
-        ComputePipelineDescriptor, Extent3d, IntoBinding, PipelineCache, Sampler,
+        BindGroupLayoutEntries, CachedComputePipelineId, ComputePass, ComputePassDescriptor,
+        ComputePipeline, ComputePipelineDescriptor, Extent3d, IntoBinding, PipelineCache, Sampler,
         SamplerBindingType, SamplerDescriptor, ShaderStages, SpecializedComputePipeline,
         SpecializedComputePipelines, StorageTextureAccess, TextureAspect, TextureDescriptor,
         TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
@@ -565,6 +565,32 @@ impl ViewDepthPyramid {
         texture_label: &'static str,
         texture_view_label: &'static str,
     ) -> ViewDepthPyramid {
+        Self::new_reusing_views(
+            render_device,
+            texture_cache,
+            depth_pyramid_dummy_texture,
+            source_rect,
+            texture_label,
+            texture_view_label,
+            None,
+        )
+    }
+
+    /// Allocates a new depth pyramid covering the given region of a depth buffer, like
+    /// [`Self::new`].
+    ///
+    /// Creating a texture view for every mip level is expensive. If `previous` is the depth
+    /// pyramid that was allocated for the same view last frame, and the [`TextureCache`] hands back
+    /// the same texture as it did then, the texture views of `previous` are reused instead.
+    pub fn new_reusing_views(
+        render_device: &RenderDevice,
+        texture_cache: &mut TextureCache,
+        depth_pyramid_dummy_texture: &TextureView,
+        source_rect: URect,
+        texture_label: &'static str,
+        texture_view_label: &'static str,
+        previous: Option<&ViewDepthPyramid>,
+    ) -> ViewDepthPyramid {
         // Calculate the size of the depth pyramid. This is the size of the
         // source region rounded down to the previous power of two.
         let size = source_rect.size();
@@ -592,24 +618,30 @@ impl ViewDepthPyramid {
             },
         );
 
-        // Create individual views for each level of the depth pyramid.
-        let depth_pyramid_mips = array::from_fn(|i| {
-            if (i as u32) < depth_pyramid_mip_count {
-                depth_pyramid.texture.create_view(&TextureViewDescriptor {
-                    label: Some(texture_view_label),
-                    format: Some(TextureFormat::R32Float),
-                    dimension: Some(TextureViewDimension::D2),
-                    usage: None,
-                    aspect: TextureAspect::All,
-                    base_mip_level: i as u32,
-                    mip_level_count: Some(1),
-                    base_array_layer: 0,
-                    array_layer_count: Some(1),
-                })
-            } else {
-                (*depth_pyramid_dummy_texture).clone()
+        // Create individual views for each level of the depth pyramid, unless the previous depth
+        // pyramid already has views of this same texture.
+        let depth_pyramid_mips = match previous {
+            Some(previous) if previous.all_mips.id() == depth_pyramid.default_view.id() => {
+                previous.mips.clone()
             }
-        });
+            _ => array::from_fn(|i| {
+                if (i as u32) < depth_pyramid_mip_count {
+                    depth_pyramid.texture.create_view(&TextureViewDescriptor {
+                        label: Some(texture_view_label),
+                        format: Some(TextureFormat::R32Float),
+                        dimension: Some(TextureViewDimension::D2),
+                        usage: None,
+                        aspect: TextureAspect::All,
+                        base_mip_level: i as u32,
+                        mip_level_count: Some(1),
+                        base_array_layer: 0,
+                        array_layer_count: Some(1),
+                    })
+                } else {
+                    (*depth_pyramid_dummy_texture).clone()
+                }
+            }),
+        };
 
         // Create the view for the depth pyramid as a whole.
         let depth_pyramid_all_mips = depth_pyramid.default_view.clone();
@@ -638,29 +670,66 @@ impl ViewDepthPyramid {
         render_device.create_bind_group(
             label,
             bind_group_layout,
-            &BindGroupEntries::sequential((
-                source_image,
-                &self.mips[0],
-                &self.mips[1],
-                &self.mips[2],
-                &self.mips[3],
-                &self.mips[4],
-                &self.mips[5],
-                &self.mips[6],
-                &self.mips[7],
-                &self.mips[8],
-                &self.mips[9],
-                &self.mips[10],
-                &self.mips[11],
-                sampler,
-            )),
+            &self.bind_group_entries(source_image, sampler),
         )
     }
 
+    /// The entries of the bind group that [`Self::create_bind_group`] creates.
+    pub fn bind_group_entries<'a, R>(
+        &'a self,
+        source_image: R,
+        sampler: &'a Sampler,
+    ) -> BindGroupEntries<'a, { DEPTH_PYRAMID_MIP_COUNT + 2 }>
+    where
+        R: IntoBinding<'a>,
+    {
+        BindGroupEntries::sequential((
+            source_image,
+            &self.mips[0],
+            &self.mips[1],
+            &self.mips[2],
+            &self.mips[3],
+            &self.mips[4],
+            &self.mips[5],
+            &self.mips[6],
+            &self.mips[7],
+            &self.mips[8],
+            &self.mips[9],
+            &self.mips[10],
+            &self.mips[11],
+            sampler,
+        ))
+    }
+
+    /// Downsamples the depth buffer into this depth pyramid, in a new compute pass.
     pub fn downsample_depth_with_ctx(
         &self,
         label: &str,
         ctx: &mut RenderContext,
+        downsample_depth_bind_group: &BindGroup,
+        downsample_depth_first_pipeline: &ComputePipeline,
+        downsample_depth_second_pipeline: &ComputePipeline,
+    ) {
+        let command_encoder = ctx.command_encoder();
+        let mut downsample_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        self.downsample_depth_with_pass(
+            &mut downsample_pass,
+            downsample_depth_bind_group,
+            downsample_depth_first_pipeline,
+            downsample_depth_second_pipeline,
+        );
+    }
+
+    /// Downsamples the depth buffer into this depth pyramid, in an existing compute pass.
+    ///
+    /// Compute passes are expensive to begin, so this allows the downsampling to share a pass with
+    /// other work. This overwrites the pass's pipeline, immediates, and bind group 0.
+    pub fn downsample_depth_with_pass(
+        &self,
+        downsample_pass: &mut ComputePass<'_>,
         downsample_depth_bind_group: &BindGroup,
         downsample_depth_first_pipeline: &ComputePipeline,
         downsample_depth_second_pipeline: &ComputePipeline,
@@ -682,11 +751,6 @@ impl ViewDepthPyramid {
             (source_size.y + 1).next_power_of_two(),
         );
 
-        let command_encoder = ctx.command_encoder();
-        let mut downsample_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-            label: Some(label),
-            timestamp_writes: None,
-        });
         downsample_pass.set_pipeline(downsample_depth_first_pipeline);
         downsample_pass.set_immediates(
             0,

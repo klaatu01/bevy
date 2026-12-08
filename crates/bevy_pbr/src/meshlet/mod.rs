@@ -3,6 +3,7 @@
 mod asset;
 #[cfg(feature = "meshlet_processor")]
 mod from_mesh;
+mod instance_buffer;
 mod instance_manager;
 mod material_pipeline_prepare;
 mod material_shade_nodes;

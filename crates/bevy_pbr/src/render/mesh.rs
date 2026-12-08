@@ -528,7 +528,7 @@ pub struct MeshTransforms {
     pub flags: u32,
 }
 
-#[derive(ShaderType, Clone)]
+#[derive(ShaderType, Clone, PartialEq)]
 pub struct MeshUniform {
     // Affine 4x3 matrices transposed to 3x4
     pub world_from_local: [Vec4; 3],

@@ -19,7 +19,7 @@ use bevy_mesh::{
     Mesh, MeshAttributeCompressionFlags, MeshVertexBufferLayout, MeshVertexBufferLayoutRef,
     MeshVertexBufferLayouts,
 };
-use bevy_platform::collections::{HashMap, HashSet};
+use bevy_platform::collections::HashMap;
 use bevy_render::{camera::ExtractedCamera, erased_render_asset::ErasedRenderAssets};
 use bevy_render::{
     camera::TemporalJitter, material_bind_groups::MaterialBindGroupAllocators, render_resource::*,
@@ -69,7 +69,10 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         With<Camera3d>,
     >,
 ) {
-    let fake_vertex_buffer_layout = &fake_vertex_buffer_layout(&mut mesh_vertex_buffer_layouts);
+    // Only needed when specializing a pipeline for the first time
+    let mut vertex_buffer_layout = None;
+
+    instance_manager.collect_materials(&render_material_instances);
 
     for (
         mut materials,
@@ -156,12 +159,8 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             None,
         );
 
-        for material_id in render_material_instances
-            .instances
-            .values()
-            .map(|instance| instance.asset_id)
-            .collect::<HashSet<_>>()
-        {
+        for material_index in 0..instance_manager.materials().len() {
+            let material_id = instance_manager.materials()[material_index];
             let Some(material) = render_materials.get(material_id) else {
                 continue;
             };
@@ -191,6 +190,9 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                     pipeline: material_pipeline.clone(),
                     properties: material.properties.clone(),
                 };
+                let fake_vertex_buffer_layout = vertex_buffer_layout.get_or_insert_with(|| {
+                    fake_vertex_buffer_layout(&mut mesh_vertex_buffer_layouts)
+                });
                 let Ok(material_pipeline_descriptor) =
                     material_pipeline_specializer.specialize(erased_key, fake_vertex_buffer_layout)
                 else {
@@ -252,7 +254,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                 pipeline_id
             };
 
-            let material_id = instance_manager.get_material_id(material_id);
+            let material_id = instance_manager.get_material_id(material_index);
             let Some(material_bind_group) =
                 material_bind_group_allocator.get(material.binding.group)
             else {
@@ -300,7 +302,10 @@ pub fn prepare_material_meshlet_meshes_prepass(
         With<Camera3d>,
     >,
 ) {
-    let fake_vertex_buffer_layout = &fake_vertex_buffer_layout(&mut mesh_vertex_buffer_layouts);
+    // Only needed when specializing a pipeline for the first time
+    let mut vertex_buffer_layout = None;
+
+    instance_manager.collect_materials(&render_material_instances);
 
     for (
         mut materials,
@@ -324,12 +329,8 @@ pub fn prepare_material_meshlet_meshes_prepass(
             None,
         );
 
-        for material_id in render_material_instances
-            .instances
-            .values()
-            .map(|instance| instance.asset_id)
-            .collect::<HashSet<_>>()
-        {
+        for material_index in 0..instance_manager.materials().len() {
+            let material_id = instance_manager.materials()[material_index];
             let Some(material) = render_materials.get(material_id) else {
                 continue;
             };
@@ -367,6 +368,9 @@ pub fn prepare_material_meshlet_meshes_prepass(
                     pipeline: prepass_pipeline.clone(),
                     properties: material.properties.clone(),
                 };
+                let fake_vertex_buffer_layout = vertex_buffer_layout.get_or_insert_with(|| {
+                    fake_vertex_buffer_layout(&mut mesh_vertex_buffer_layouts)
+                });
                 let Ok(material_pipeline_descriptor) =
                     material_pipeline_specializer.specialize(erased_key, fake_vertex_buffer_layout)
                 else {
@@ -444,7 +448,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
                 pipeline_id
             };
 
-            let material_id = instance_manager.get_material_id(material_id);
+            let material_id = instance_manager.get_material_id(material_index);
             let Some(material_bind_group) =
                 material_bind_group_allocator.get(material.binding.group)
             else {

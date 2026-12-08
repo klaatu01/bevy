@@ -10,7 +10,7 @@ use bevy_ecs::{
     entity::{Entity, EntityHashMap},
     query::AnyOf,
     resource::Resource,
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, Local, Query, Res, ResMut},
 };
 use bevy_image::ToExtents;
 use bevy_math::{URect, UVec2, Vec4Swizzles};
@@ -22,6 +22,91 @@ use bevy_render::{
 };
 use binding_types::*;
 use core::iter;
+
+/// Initial value of the indirect dispatch arguments buffers in [`MeshletViewBuffers`].
+const DISPATCH_INDIRECT_ARGS_RESET: DispatchIndirectArgs =
+    DispatchIndirectArgs { x: 0, y: 1, z: 1 };
+
+/// Initial value of the hardware raster indirect draw arguments buffer in [`MeshletViewBuffers`].
+const HARDWARE_RASTER_INDIRECT_ARGS_RESET: DrawIndirectArgs = DrawIndirectArgs {
+    vertex_count: 128 * 3,
+    instance_count: 0,
+    first_vertex: 0,
+    first_instance: 0,
+};
+
+/// Small per-view buffers holding the counters and indirect arguments that the culling and
+/// rasterization passes for a view write to.
+///
+/// Creating GPU buffers is expensive, so these are created once per view and reused across frames.
+/// The passes never restore the contents themselves, so [`ResourceManager::reset_view_buffers`]
+/// must be called before each time a view is culled and rasterized.
+#[derive(Clone)]
+pub struct MeshletViewBuffers {
+    second_pass_count: Buffer,
+    second_pass_dispatch: Buffer,
+    first_bvh_cull_count_front: Buffer,
+    first_bvh_cull_dispatch_front: Buffer,
+    first_bvh_cull_count_back: Buffer,
+    first_bvh_cull_dispatch_back: Buffer,
+    second_bvh_cull_count_front: Buffer,
+    second_bvh_cull_dispatch_front: Buffer,
+    second_bvh_cull_count_back: Buffer,
+    second_bvh_cull_dispatch_back: Buffer,
+    front_meshlet_cull_count: Buffer,
+    front_meshlet_cull_dispatch: Buffer,
+    back_meshlet_cull_count: Buffer,
+    back_meshlet_cull_dispatch: Buffer,
+    visibility_buffer_software_raster_indirect_args: Buffer,
+    visibility_buffer_hardware_raster_indirect_args: Buffer,
+}
+
+impl MeshletViewBuffers {
+    fn new(render_device: &RenderDevice) -> Self {
+        // All of these need `COPY_DST` so that `ResourceManager::reset_view_buffers` can reset them.
+        let count = |label: &str| {
+            render_device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::bytes_of(&0u32),
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            })
+        };
+        let dispatch = |label: &str| {
+            render_device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some(label),
+                contents: DISPATCH_INDIRECT_ARGS_RESET.as_bytes(),
+                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+            })
+        };
+
+        Self {
+            second_pass_count: count("meshlet_second_pass_count"),
+            second_pass_dispatch: dispatch("meshlet_second_pass_dispatch"),
+            first_bvh_cull_count_front: count("meshlet_first_bvh_cull_count_front"),
+            first_bvh_cull_dispatch_front: dispatch("meshlet_first_bvh_cull_dispatch_front"),
+            first_bvh_cull_count_back: count("meshlet_first_bvh_cull_count_back"),
+            first_bvh_cull_dispatch_back: dispatch("meshlet_first_bvh_cull_dispatch_back"),
+            second_bvh_cull_count_front: count("meshlet_second_bvh_cull_count_front"),
+            second_bvh_cull_dispatch_front: dispatch("meshlet_second_bvh_cull_dispatch_front"),
+            second_bvh_cull_count_back: count("meshlet_second_bvh_cull_count_back"),
+            second_bvh_cull_dispatch_back: dispatch("meshlet_second_bvh_cull_dispatch_back"),
+            front_meshlet_cull_count: count("meshlet_front_meshlet_cull_count"),
+            front_meshlet_cull_dispatch: dispatch("meshlet_front_meshlet_cull_dispatch"),
+            back_meshlet_cull_count: count("meshlet_back_meshlet_cull_count"),
+            back_meshlet_cull_dispatch: dispatch("meshlet_back_meshlet_cull_dispatch"),
+            visibility_buffer_software_raster_indirect_args: dispatch(
+                "meshlet_visibility_buffer_software_raster_indirect_args",
+            ),
+            visibility_buffer_hardware_raster_indirect_args: render_device.create_buffer_with_data(
+                &BufferInitDescriptor {
+                    label: Some("meshlet_visibility_buffer_hardware_raster_indirect_args"),
+                    contents: HARDWARE_RASTER_INDIRECT_ARGS_RESET.as_bytes(),
+                    usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                },
+            ),
+        }
+    }
+}
 
 /// Manages per-view and per-cluster GPU resources for [`MeshletPlugin`](`super::MeshletPlugin`).
 #[derive(Resource)]
@@ -48,6 +133,13 @@ pub struct ResourceManager {
 
     // TODO
     previous_depth_pyramids: EntityHashMap<TextureView>,
+
+    /// Per-view buffers that are reused across frames
+    view_buffers: EntityHashMap<MeshletViewBuffers>,
+    /// Source for resetting the indirect dispatch arguments buffers in [`MeshletViewBuffers`]
+    dispatch_indirect_args_reset: Buffer,
+    /// Source for resetting the hardware raster indirect draw arguments buffer in [`MeshletViewBuffers`]
+    hardware_raster_indirect_args_reset: Buffer,
 
     // Bind group layouts
     pub clear_visibility_buffer_bind_group_layout: BindGroupLayoutDescriptor,
@@ -132,6 +224,22 @@ impl ResourceManager {
             ),
 
             previous_depth_pyramids: EntityHashMap::default(),
+
+            view_buffers: EntityHashMap::default(),
+            dispatch_indirect_args_reset: render_device.create_buffer_with_data(
+                &BufferInitDescriptor {
+                    label: Some("meshlet_dispatch_indirect_args_reset"),
+                    contents: DISPATCH_INDIRECT_ARGS_RESET.as_bytes(),
+                    usage: BufferUsages::COPY_SRC,
+                },
+            ),
+            hardware_raster_indirect_args_reset: render_device.create_buffer_with_data(
+                &BufferInitDescriptor {
+                    label: Some("meshlet_hardware_raster_indirect_args_reset"),
+                    contents: HARDWARE_RASTER_INDIRECT_ARGS_RESET.as_bytes(),
+                    usage: BufferUsages::COPY_SRC,
+                },
+            ),
 
             // TODO: Buffer min sizes
             clear_visibility_buffer_bind_group_layout: BindGroupLayoutDescriptor::new(
@@ -445,6 +553,57 @@ impl ResourceManager {
             }),
         }
     }
+
+    /// Resets the contents of a view's [`MeshletViewBuffers`] to their initial values.
+    ///
+    /// The buffers are reused across frames, and the passes that write to them rely on them
+    /// starting out zeroed (or, for indirect arguments, as an empty dispatch/draw).
+    pub fn reset_view_buffers(
+        &self,
+        command_encoder: &mut CommandEncoder,
+        view_resources: &MeshletViewResources,
+    ) {
+        for count in [
+            &view_resources.second_pass_count,
+            &view_resources.first_bvh_cull_count_front,
+            &view_resources.first_bvh_cull_count_back,
+            &view_resources.second_bvh_cull_count_front,
+            &view_resources.second_bvh_cull_count_back,
+            &view_resources.front_meshlet_cull_count,
+            &view_resources.back_meshlet_cull_count,
+        ] {
+            command_encoder.clear_buffer(count, 0, None);
+        }
+
+        // The whole struct is restored rather than only the count, as remapping a 1D dispatch to 2D
+        // also writes to `y`.
+        for dispatch in [
+            &view_resources.second_pass_dispatch,
+            &view_resources.first_bvh_cull_dispatch_front,
+            &view_resources.first_bvh_cull_dispatch_back,
+            &view_resources.second_bvh_cull_dispatch_front,
+            &view_resources.second_bvh_cull_dispatch_back,
+            &view_resources.front_meshlet_cull_dispatch,
+            &view_resources.back_meshlet_cull_dispatch,
+            &view_resources.visibility_buffer_software_raster_indirect_args,
+        ] {
+            command_encoder.copy_buffer_to_buffer(
+                &self.dispatch_indirect_args_reset,
+                0,
+                dispatch,
+                0,
+                size_of::<DispatchIndirectArgs>() as u64,
+            );
+        }
+
+        command_encoder.copy_buffer_to_buffer(
+            &self.hardware_raster_indirect_args_reset,
+            0,
+            &view_resources.visibility_buffer_hardware_raster_indirect_args,
+            0,
+            size_of::<DrawIndirectArgs>() as u64,
+        );
+    }
 }
 
 // ------------ TODO: Everything under here needs to be rewritten and cached ------------
@@ -484,6 +643,119 @@ pub struct MeshletViewResources {
     not_shadow_view: bool,
 }
 
+/// The `wgpu` buffer type, which this crate has no other way to name.
+type WgpuBuffer = <Buffer as core::ops::Deref>::Target;
+
+/// A resource that a [`CachedBindGroup`] was created with.
+enum BoundResource {
+    Buffer {
+        buffer: WgpuBuffer,
+        offset: BufferAddress,
+        size: Option<BufferSize>,
+    },
+    TextureView(WgpuTextureView),
+    Sampler(WgpuSampler),
+}
+
+impl BoundResource {
+    /// Returns `None` for the kinds of resource that this can't compare.
+    fn new(resource: &BindingResource) -> Option<Self> {
+        match resource {
+            BindingResource::Buffer(binding) => Some(Self::Buffer {
+                buffer: binding.buffer.clone(),
+                offset: binding.offset,
+                size: binding.size,
+            }),
+            BindingResource::TextureView(texture_view) => {
+                Some(Self::TextureView((*texture_view).clone()))
+            }
+            BindingResource::Sampler(sampler) => Some(Self::Sampler((*sampler).clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether binding `resource` would bind exactly what this is.
+    fn is(&self, resource: &BindingResource) -> bool {
+        match (self, resource) {
+            (
+                Self::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                },
+                BindingResource::Buffer(binding),
+            ) => buffer == binding.buffer && *offset == binding.offset && *size == binding.size,
+            (Self::TextureView(texture_view), BindingResource::TextureView(other)) => {
+                texture_view == *other
+            }
+            (Self::Sampler(sampler), BindingResource::Sampler(other)) => sampler == *other,
+            _ => false,
+        }
+    }
+}
+
+/// A bind group that's only re-created when its layout or the resources bound to it change, as
+/// creating bind groups is expensive.
+#[derive(Default)]
+struct CachedBindGroup {
+    /// The bind group, along with the layout and resources it was created with.
+    cached: Option<(BindGroup, BindGroupLayoutId, Vec<(u32, BoundResource)>)>,
+}
+
+impl CachedBindGroup {
+    fn get(
+        &mut self,
+        render_device: &RenderDevice,
+        label: &'static str,
+        layout: &BindGroupLayout,
+        entries: &[BindGroupEntry],
+    ) -> BindGroup {
+        if let Some((bind_group, cached_layout, cached_resources)) = &self.cached
+            && *cached_layout == layout.id()
+            && cached_resources.len() == entries.len()
+            && cached_resources
+                .iter()
+                .zip(entries)
+                .all(|((binding, resource), entry)| {
+                    *binding == entry.binding && resource.is(&entry.resource)
+                })
+        {
+            return bind_group.clone();
+        }
+
+        let bind_group = render_device.create_bind_group(label, layout, entries);
+        // If any of the resources can't be compared, cache nothing, so that the bind group is
+        // re-created every time.
+        self.cached = entries
+            .iter()
+            .map(|entry| Some((entry.binding, BoundResource::new(&entry.resource)?)))
+            .collect::<Option<Vec<_>>>()
+            .map(|resources| (bind_group.clone(), layout.id(), resources));
+        bind_group
+    }
+}
+
+/// The cached form of a view's [`MeshletViewBindGroups`].
+#[derive(Default)]
+pub struct MeshletViewBindGroupCache {
+    clear_visibility_buffer: CachedBindGroup,
+    first_instance_cull: CachedBindGroup,
+    second_instance_cull: CachedBindGroup,
+    first_bvh_cull_ping: CachedBindGroup,
+    first_bvh_cull_pong: CachedBindGroup,
+    second_bvh_cull_ping: CachedBindGroup,
+    second_bvh_cull_pong: CachedBindGroup,
+    first_meshlet_cull: CachedBindGroup,
+    second_meshlet_cull: CachedBindGroup,
+    downsample_depth: CachedBindGroup,
+    visibility_buffer_raster: CachedBindGroup,
+    resolve_depth: CachedBindGroup,
+    resolve_material_depth: CachedBindGroup,
+    material_shade: CachedBindGroup,
+    remap_1d_to_2d_dispatch: CachedBindGroup,
+    fill_counts: CachedBindGroup,
+}
+
 #[derive(Component)]
 pub struct MeshletViewBindGroups {
     pub clear_visibility_buffer: BindGroup,
@@ -513,12 +785,18 @@ pub fn prepare_meshlet_per_frame_resources(
         &ExtractedView,
         Option<&RenderLayers>,
         AnyOf<(&Camera3d, &ShadowView)>,
+        Option<&MeshletViewResources>,
     )>,
     mut texture_cache: ResMut<TextureCache>,
     render_queue: Res<RenderQueue>,
     render_device: Res<RenderDevice>,
     mut commands: Commands,
 ) {
+    // Free the buffers of views that no longer exist
+    resource_manager
+        .view_buffers
+        .retain(|view_entity, _| views.contains(*view_entity));
+
     if instance_manager.scene_instance_count == 0 {
         return;
     }
@@ -554,7 +832,7 @@ pub fn prepare_meshlet_per_frame_resources(
         }
     };
 
-    for (view_entity, view, render_layers, (_, shadow_view)) in &views {
+    for (view_entity, view, render_layers, (_, shadow_view), previous_view_resources) in &views {
         let not_shadow_view = shadow_view.is_none();
 
         let instance_visibility = instance_manager
@@ -565,23 +843,28 @@ pub fn prepare_meshlet_per_frame_resources(
                 buffer.set_label(Some("meshlet_view_instance_visibility"));
                 buffer
             });
-        for (instance_index, (_, layers, not_shadow_caster)) in
-            instance_manager.instances.iter().enumerate()
-        {
-            // If either the layers don't match the view's layers or this is a shadow view
-            // and the instance is not a shadow caster, hide the instance for this view
-            if !render_layers
-                .unwrap_or(&RenderLayers::default())
-                .intersects(layers)
-                || (shadow_view.is_some() && *not_shadow_caster)
+        // Instances are only ever hidden from a view by their render layers, or by not casting
+        // shadows. Most scenes use neither, in which case there's no need to check every instance.
+        let view_layers = render_layers.unwrap_or_default();
+        let may_hide_instances = instance_manager.any_instance_has_render_layers
+            || !view_layers.intersects(&RenderLayers::default())
+            || (shadow_view.is_some() && instance_manager.any_instance_is_not_shadow_caster);
+        if may_hide_instances {
+            for (instance_index, (_, layers, not_shadow_caster)) in
+                instance_manager.instances.iter().enumerate()
             {
-                let vec = instance_visibility.get_mut();
-                let index = instance_index / 32;
-                let bit = instance_index - index * 32;
-                if vec.len() <= index {
-                    vec.extend(iter::repeat_n(0, index - vec.len() + 1));
+                // If either the layers don't match the view's layers or this is a shadow view
+                // and the instance is not a shadow caster, hide the instance for this view
+                if !view_layers.intersects(layers) || (shadow_view.is_some() && *not_shadow_caster)
+                {
+                    let vec = instance_visibility.get_mut();
+                    let index = instance_index / 32;
+                    let bit = instance_index - index * 32;
+                    if vec.len() <= index {
+                        vec.extend(iter::repeat_n(0, index - vec.len() + 1));
+                    }
+                    vec[index] |= 1 << bit;
                 }
-                vec[index] |= 1 << bit;
             }
         }
         instance_visibility.write_buffer(&render_device, &render_queue);
@@ -620,119 +903,39 @@ pub fn prepare_meshlet_per_frame_resources(
             },
         );
 
-        let second_pass_count = render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("meshlet_second_pass_count"),
-            contents: bytemuck::bytes_of(&0u32),
-            usage: BufferUsages::STORAGE,
-        });
-        let second_pass_dispatch = render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("meshlet_second_pass_dispatch"),
-            contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-            usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
-        });
+        // Reuse this view's buffers from the previous frame, creating them the first time the view
+        // is seen. Their contents are reset in `meshlet_visibility_buffer_raster`.
+        let MeshletViewBuffers {
+            second_pass_count,
+            second_pass_dispatch,
+            first_bvh_cull_count_front,
+            first_bvh_cull_dispatch_front,
+            first_bvh_cull_count_back,
+            first_bvh_cull_dispatch_back,
+            second_bvh_cull_count_front,
+            second_bvh_cull_dispatch_front,
+            second_bvh_cull_count_back,
+            second_bvh_cull_dispatch_back,
+            front_meshlet_cull_count,
+            front_meshlet_cull_dispatch,
+            back_meshlet_cull_count,
+            back_meshlet_cull_dispatch,
+            visibility_buffer_software_raster_indirect_args,
+            visibility_buffer_hardware_raster_indirect_args,
+        } = resource_manager
+            .view_buffers
+            .entry(view_entity)
+            .or_insert_with(|| MeshletViewBuffers::new(&render_device))
+            .clone();
 
-        let first_bvh_cull_count_front =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_first_bvh_cull_count_front"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            });
-        let first_bvh_cull_dispatch_front =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_first_bvh_cull_dispatch_front"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
-            });
-        let first_bvh_cull_count_back =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_first_bvh_cull_count_back"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            });
-        let first_bvh_cull_dispatch_back =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_first_bvh_cull_dispatch_back"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
-            });
-
-        let second_bvh_cull_count_front =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_second_bvh_cull_count_front"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            });
-        let second_bvh_cull_dispatch_front =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_second_bvh_cull_dispatch_front"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
-            });
-        let second_bvh_cull_count_back =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_second_bvh_cull_count_back"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            });
-        let second_bvh_cull_dispatch_back =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_second_bvh_cull_dispatch_back"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
-            });
-
-        let front_meshlet_cull_count =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_front_meshlet_cull_count"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE,
-            });
-        let front_meshlet_cull_dispatch =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_front_meshlet_cull_dispatch"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
-            });
-        let back_meshlet_cull_count =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_back_meshlet_cull_count"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE,
-            });
-        let back_meshlet_cull_dispatch =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_back_meshlet_cull_dispatch"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
-            });
-
-        let visibility_buffer_software_raster_indirect_args = render_device
-            .create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_visibility_buffer_software_raster_indirect_args"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
-            });
-
-        let visibility_buffer_hardware_raster_indirect_args = render_device
-            .create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_visibility_buffer_hardware_raster_indirect_args"),
-                contents: DrawIndirectArgs {
-                    vertex_count: 128 * 3,
-                    instance_count: 0,
-                    first_vertex: 0,
-                    first_instance: 0,
-                }
-                .as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
-            });
-
-        let depth_pyramid = ViewDepthPyramid::new(
+        let depth_pyramid = ViewDepthPyramid::new_reusing_views(
             &render_device,
             &mut texture_cache,
             &resource_manager.depth_pyramid_dummy_texture,
             URect::from_corners(UVec2::ZERO, view.viewport.zw()),
             "meshlet_depth_pyramid",
             "meshlet_depth_pyramid_texture_view",
+            previous_view_resources.map(|view_resources| &view_resources.depth_pyramid),
         );
 
         let previous_depth_pyramid =
@@ -801,8 +1004,12 @@ pub fn prepare_meshlet_view_bind_groups(
     previous_view_uniforms: Res<PreviousViewUniforms>,
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
+    mut bind_group_caches: Local<EntityHashMap<MeshletViewBindGroupCache>>,
     mut commands: Commands,
 ) {
+    // Free the bind groups of views that no longer exist
+    bind_group_caches.retain(|view_entity, _| views.contains(*view_entity));
+
     let (Some(view_uniforms), Some(previous_view_uniforms)) = (
         view_uniforms.uniforms.binding(),
         previous_view_uniforms.uniforms.binding(),
@@ -812,7 +1019,12 @@ pub fn prepare_meshlet_view_bind_groups(
 
     // TODO: Some of these bind groups can be reused across multiple views
     for (view_entity, view_resources) in &views {
-        let clear_visibility_buffer = render_device.create_bind_group(
+        // Most of what's bound stays the same from frame to frame,
+        // so each bind group is only re-created when something bound to it changes.
+        let cache = bind_group_caches.entry(view_entity).or_default();
+
+        let clear_visibility_buffer = cache.clear_visibility_buffer.get(
+            &render_device,
             "meshlet_clear_visibility_buffer_bind_group",
             &pipeline_cache.get_bind_group_layout(if view_resources.not_shadow_view {
                 &resource_manager.clear_visibility_buffer_bind_group_layout
@@ -822,7 +1034,8 @@ pub fn prepare_meshlet_view_bind_groups(
             &BindGroupEntries::single(&view_resources.visibility_buffer.default_view),
         );
 
-        let first_instance_cull = render_device.create_bind_group(
+        let first_instance_cull = cache.first_instance_cull.get(
+            &render_device,
             "meshlet_first_instance_cull_bind_group",
             &pipeline_cache
                 .get_bind_group_layout(&resource_manager.first_instance_cull_bind_group_layout),
@@ -847,7 +1060,8 @@ pub fn prepare_meshlet_view_bind_groups(
             )),
         );
 
-        let second_instance_cull = render_device.create_bind_group(
+        let second_instance_cull = cache.second_instance_cull.get(
+            &render_device,
             "meshlet_second_instance_cull_bind_group",
             &pipeline_cache
                 .get_bind_group_layout(&resource_manager.second_instance_cull_bind_group_layout),
@@ -871,7 +1085,8 @@ pub fn prepare_meshlet_view_bind_groups(
             )),
         );
 
-        let first_bvh_cull_ping = render_device.create_bind_group(
+        let first_bvh_cull_ping = cache.first_bvh_cull_ping.get(
+            &render_device,
             "meshlet_first_bvh_cull_ping_bind_group",
             &pipeline_cache
                 .get_bind_group_layout(&resource_manager.first_bvh_cull_bind_group_layout),
@@ -908,7 +1123,8 @@ pub fn prepare_meshlet_view_bind_groups(
             )),
         );
 
-        let first_bvh_cull_pong = render_device.create_bind_group(
+        let first_bvh_cull_pong = cache.first_bvh_cull_pong.get(
+            &render_device,
             "meshlet_first_bvh_cull_pong_bind_group",
             &pipeline_cache
                 .get_bind_group_layout(&resource_manager.first_bvh_cull_bind_group_layout),
@@ -945,7 +1161,8 @@ pub fn prepare_meshlet_view_bind_groups(
             )),
         );
 
-        let second_bvh_cull_ping = render_device.create_bind_group(
+        let second_bvh_cull_ping = cache.second_bvh_cull_ping.get(
+            &render_device,
             "meshlet_second_bvh_cull_ping_bind_group",
             &pipeline_cache
                 .get_bind_group_layout(&resource_manager.second_bvh_cull_bind_group_layout),
@@ -977,7 +1194,8 @@ pub fn prepare_meshlet_view_bind_groups(
             )),
         );
 
-        let second_bvh_cull_pong = render_device.create_bind_group(
+        let second_bvh_cull_pong = cache.second_bvh_cull_pong.get(
+            &render_device,
             "meshlet_second_bvh_cull_pong_bind_group",
             &pipeline_cache
                 .get_bind_group_layout(&resource_manager.second_bvh_cull_bind_group_layout),
@@ -1009,7 +1227,8 @@ pub fn prepare_meshlet_view_bind_groups(
             )),
         );
 
-        let first_meshlet_cull = render_device.create_bind_group(
+        let first_meshlet_cull = cache.first_meshlet_cull.get(
+            &render_device,
             "meshlet_first_meshlet_cull_bind_group",
             &pipeline_cache
                 .get_bind_group_layout(&resource_manager.first_meshlet_cull_bind_group_layout),
@@ -1040,7 +1259,8 @@ pub fn prepare_meshlet_view_bind_groups(
             )),
         );
 
-        let second_meshlet_cull = render_device.create_bind_group(
+        let second_meshlet_cull = cache.second_meshlet_cull.get(
+            &render_device,
             "meshlet_second_meshlet_cull_bind_group",
             &pipeline_cache
                 .get_bind_group_layout(&resource_manager.second_meshlet_cull_bind_group_layout),
@@ -1067,7 +1287,7 @@ pub fn prepare_meshlet_view_bind_groups(
             )),
         );
 
-        let downsample_depth = view_resources.depth_pyramid.create_bind_group(
+        let downsample_depth = cache.downsample_depth.get(
             &render_device,
             "meshlet_downsample_depth_bind_group",
             &pipeline_cache.get_bind_group_layout(if view_resources.not_shadow_view {
@@ -1075,11 +1295,14 @@ pub fn prepare_meshlet_view_bind_groups(
             } else {
                 &resource_manager.downsample_depth_shadow_view_bind_group_layout
             }),
-            &view_resources.visibility_buffer.default_view,
-            &resource_manager.depth_pyramid_sampler,
+            &view_resources.depth_pyramid.bind_group_entries(
+                &view_resources.visibility_buffer.default_view,
+                &resource_manager.depth_pyramid_sampler,
+            ),
         );
 
-        let visibility_buffer_raster = render_device.create_bind_group(
+        let visibility_buffer_raster = cache.visibility_buffer_raster.get(
+            &render_device,
             "meshlet_visibility_raster_buffer_bind_group",
             &pipeline_cache.get_bind_group_layout(if view_resources.not_shadow_view {
                 &resource_manager.visibility_buffer_raster_bind_group_layout
@@ -1105,7 +1328,8 @@ pub fn prepare_meshlet_view_bind_groups(
             )),
         );
 
-        let resolve_depth = render_device.create_bind_group(
+        let resolve_depth = cache.resolve_depth.get(
+            &render_device,
             "meshlet_resolve_depth_bind_group",
             &pipeline_cache.get_bind_group_layout(if view_resources.not_shadow_view {
                 &resource_manager.resolve_depth_bind_group_layout
@@ -1116,7 +1340,8 @@ pub fn prepare_meshlet_view_bind_groups(
         );
 
         let resolve_material_depth = view_resources.material_depth.as_ref().map(|_| {
-            render_device.create_bind_group(
+            cache.resolve_material_depth.get(
+                &render_device,
                 "meshlet_resolve_material_depth_bind_group",
                 &pipeline_cache.get_bind_group_layout(
                     &resource_manager.resolve_material_depth_bind_group_layout,
@@ -1132,7 +1357,8 @@ pub fn prepare_meshlet_view_bind_groups(
         });
 
         let material_shade = view_resources.material_depth.as_ref().map(|_| {
-            render_device.create_bind_group(
+            cache.material_shade.get(
+                &render_device,
                 "meshlet_mesh_material_shade_bind_group",
                 &pipeline_cache
                     .get_bind_group_layout(&resource_manager.material_shade_bind_group_layout),
@@ -1155,7 +1381,8 @@ pub fn prepare_meshlet_view_bind_groups(
             .remap_1d_to_2d_dispatch_bind_group_layout
             .as_ref()
             .map(|layout| {
-                render_device.create_bind_group(
+                cache.remap_1d_to_2d_dispatch.get(
+                    &render_device,
                     "meshlet_remap_1d_to_2d_dispatch_bind_group",
                     &pipeline_cache.get_bind_group_layout(layout),
                     &BindGroupEntries::sequential((
@@ -1173,7 +1400,8 @@ pub fn prepare_meshlet_view_bind_groups(
             .remap_1d_to_2d_dispatch_bind_group_layout
             .is_some()
         {
-            render_device.create_bind_group(
+            cache.fill_counts.get(
+                &render_device,
                 "meshlet_fill_counts_bind_group",
                 &pipeline_cache
                     .get_bind_group_layout(&resource_manager.fill_counts_bind_group_layout),
@@ -1193,7 +1421,8 @@ pub fn prepare_meshlet_view_bind_groups(
                 )),
             )
         } else {
-            render_device.create_bind_group(
+            cache.fill_counts.get(
+                &render_device,
                 "meshlet_fill_counts_bind_group",
                 &pipeline_cache
                     .get_bind_group_layout(&resource_manager.fill_counts_bind_group_layout),

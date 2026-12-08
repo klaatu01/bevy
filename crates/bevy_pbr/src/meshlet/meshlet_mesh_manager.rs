@@ -43,7 +43,16 @@ pub fn init_meshlet_mesh_manager(mut commands: Commands, render_device: Res<Rend
 }
 
 impl MeshletMeshManager {
-    // Returns the index of the root BVH node, as well as the depth of the BVH.
+    /// Returns the index of the root BVH node, the AABB, and the depth of the BVH of a
+    /// [`MeshletMesh`] that has already been queued for upload to the GPU, or `None` if it hasn't
+    /// been yet.
+    pub fn get(&self, asset_id: AssetId<MeshletMesh>) -> Option<(u32, MeshletAabb, u32)> {
+        self.meshlet_mesh_slices
+            .get(&asset_id)
+            .map(|(slices, aabb, bvh_depth)| (root_bvh_node(slices), *aabb, *bvh_depth))
+    }
+
+    // Returns the index of the root BVH node, the AABB, and the depth of the BVH.
     pub fn queue_upload_if_needed(
         &mut self,
         asset_id: AssetId<MeshletMesh>,
@@ -98,17 +107,12 @@ impl MeshletMeshManager {
         };
 
         // If the MeshletMesh asset has not been uploaded to the GPU yet, queue it for uploading
-        let ([_, _, _, _, bvh_node_slice, _, _], aabb, bvh_depth) = self
+        let (slices, aabb, bvh_depth) = self
             .meshlet_mesh_slices
             .entry(asset_id)
-            .or_insert_with_key(queue_meshlet_mesh)
-            .clone();
+            .or_insert_with_key(queue_meshlet_mesh);
 
-        (
-            (bvh_node_slice.start / size_of::<BvhNode>() as u64) as u32,
-            aabb,
-            bvh_depth,
-        )
+        (root_bvh_node(slices), *aabb, *bvh_depth)
     }
 
     pub fn remove(&mut self, asset_id: &AssetId<MeshletMesh>) {
@@ -129,6 +133,12 @@ impl MeshletMeshManager {
                 .mark_slice_unused(meshlet_cull_data_slice);
         }
     }
+}
+
+/// The index of a [`MeshletMesh`]'s root BVH node, given the slices of the GPU buffers it occupies.
+fn root_bvh_node(slices: &[Range<BufferAddress>; 7]) -> u32 {
+    let [_, _, _, _, bvh_node_slice, _, _] = slices;
+    (bvh_node_slice.start / size_of::<BvhNode>() as u64) as u32
 }
 
 /// Upload all newly queued [`MeshletMesh`] asset data to the GPU.

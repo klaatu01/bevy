@@ -119,7 +119,7 @@ pub struct MeshletCullData {
 }
 
 /// An axis-aligned bounding box used for a [`Meshlet`].
-#[derive(Copy, Clone, Default, Pod, Zeroable, ShaderType)]
+#[derive(Copy, Clone, Default, PartialEq, Pod, Zeroable, ShaderType)]
 #[repr(C)]
 pub struct MeshletAabb {
     pub center: Vec3,

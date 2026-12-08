@@ -1,4 +1,7 @@
-use super::{meshlet_mesh_manager::MeshletMeshManager, MeshletMesh, MeshletMesh3d};
+use super::{
+    instance_buffer::InstanceBuffer, meshlet_mesh_manager::MeshletMeshManager, MeshletMesh,
+    MeshletMesh3d,
+};
 use crate::{
     meshlet::asset::MeshletAabb, MeshFlags, MeshTransforms, MeshUniform, PreviousGlobalTransform,
     RenderMaterialInstances,
@@ -13,7 +16,7 @@ use bevy_ecs::{
     system::{Local, Query, Res, ResMut, SystemState},
 };
 use bevy_light::{NotShadowCaster, NotShadowReceiver};
-use bevy_platform::collections::{HashMap, HashSet};
+use bevy_platform::collections::HashMap;
 use bevy_render::{
     material_bind_groups::{MaterialBindingId, RenderMaterialBindings},
     render_resource::StorageBuffer,
@@ -35,22 +38,33 @@ pub struct InstanceManager {
     /// Per-instance [`MainEntity`], [`RenderLayers`], and [`NotShadowCaster`].
     pub instances: Vec<(MainEntity, RenderLayers, bool)>,
     /// Per-instance [`MeshUniform`].
-    pub instance_uniforms: StorageBuffer<Vec<MeshUniform>>,
+    pub instance_uniforms: InstanceBuffer<MeshUniform>,
     /// Per-instance model-space AABB.
-    pub instance_aabbs: StorageBuffer<Vec<MeshletAabb>>,
+    pub instance_aabbs: InstanceBuffer<MeshletAabb>,
     /// Per-instance material ID.
-    pub instance_material_ids: StorageBuffer<Vec<u32>>,
+    pub instance_material_ids: InstanceBuffer<u32>,
     /// Per-instance index to the root node of the instance's BVH.
-    pub instance_bvh_root_nodes: StorageBuffer<Vec<u32>>,
+    pub instance_bvh_root_nodes: InstanceBuffer<u32>,
     /// Per-view per-instance visibility bit. Used for [`RenderLayers`] and [`NotShadowCaster`] support.
     pub view_instance_visibility: EntityHashMap<StorageBuffer<Vec<u32>>>,
+    /// Whether any instance has a [`RenderLayers`] component.
+    pub any_instance_has_render_layers: bool,
+    /// Whether any instance has a [`NotShadowCaster`] component.
+    pub any_instance_is_not_shadow_caster: bool,
 
+    /// The materials used by at least one instance, without duplicates.
+    /// Filled by [`Self::collect_materials`].
+    materials: Vec<UntypedAssetId>,
+    /// Map of material asset to its index in [`Self::materials`].
+    material_index_lookup: HashMap<UntypedAssetId, u32>,
+    /// Per-instance index into [`Self::materials`], or `u32::MAX` if the instance has no material.
+    instance_material_indices: Vec<u32>,
+    /// Whether [`Self::collect_materials`] has ran this frame.
+    materials_collected: bool,
+    /// Material ID of each material in [`Self::materials`], or 0 if it has not been assigned one.
+    material_ids: Vec<u32>,
     /// Next material ID available.
     next_material_id: u32,
-    /// Map of material asset to material ID.
-    material_id_lookup: HashMap<UntypedAssetId, u32>,
-    /// Set of material IDs used in the scene.
-    material_ids_present_in_scene: HashSet<u32>,
 }
 
 impl InstanceManager {
@@ -60,31 +74,20 @@ impl InstanceManager {
             max_bvh_depth: 0,
 
             instances: Vec::new(),
-            instance_uniforms: {
-                let mut buffer = StorageBuffer::default();
-                buffer.set_label(Some("meshlet_instance_uniforms"));
-                buffer
-            },
-            instance_aabbs: {
-                let mut buffer = StorageBuffer::default();
-                buffer.set_label(Some("meshlet_instance_aabbs"));
-                buffer
-            },
-            instance_material_ids: {
-                let mut buffer = StorageBuffer::default();
-                buffer.set_label(Some("meshlet_instance_material_ids"));
-                buffer
-            },
-            instance_bvh_root_nodes: {
-                let mut buffer = StorageBuffer::default();
-                buffer.set_label(Some("meshlet_instance_bvh_root_nodes"));
-                buffer
-            },
+            instance_uniforms: InstanceBuffer::new("meshlet_instance_uniforms"),
+            instance_aabbs: InstanceBuffer::new("meshlet_instance_aabbs"),
+            instance_material_ids: InstanceBuffer::new("meshlet_instance_material_ids"),
+            instance_bvh_root_nodes: InstanceBuffer::new("meshlet_instance_bvh_root_nodes"),
             view_instance_visibility: EntityHashMap::default(),
+            any_instance_has_render_layers: false,
+            any_instance_is_not_shadow_caster: false,
 
+            materials: Vec::new(),
+            material_index_lookup: HashMap::default(),
+            instance_material_indices: Vec::new(),
+            materials_collected: false,
+            material_ids: Vec::new(),
             next_material_id: 0,
-            material_id_lookup: HashMap::default(),
-            material_ids_present_in_scene: HashSet::default(),
         }
     }
 
@@ -154,21 +157,59 @@ impl InstanceManager {
 
         self.scene_instance_count += 1;
         self.max_bvh_depth = self.max_bvh_depth.max(bvh_depth);
+        self.any_instance_has_render_layers |= render_layers.is_some();
+        self.any_instance_is_not_shadow_caster |= not_shadow_caster;
     }
 
-    /// Get the material ID for a [`crate::Material`].
-    pub fn get_material_id(&mut self, material_asset_id: UntypedAssetId) -> u32 {
-        *self
-            .material_id_lookup
-            .entry(material_asset_id)
-            .or_insert_with(|| {
-                self.next_material_id += 1;
-                self.next_material_id
-            })
+    /// Finds the material of every instance, if that has not already been done this frame.
+    ///
+    /// Must be called before using [`Self::materials`] or [`Self::get_material_id`].
+    pub fn collect_materials(&mut self, render_material_instances: &RenderMaterialInstances) {
+        if self.materials_collected {
+            return;
+        }
+        self.materials_collected = true;
+
+        // Instances are often spawned in runs that share a material,
+        // so remember the last one to skip most of the map lookups.
+        let mut previous = None;
+        for (instance, _, _) in &self.instances {
+            let Some(material) = render_material_instances.mesh_material(*instance) else {
+                self.instance_material_indices.push(u32::MAX);
+                continue;
+            };
+
+            let material_index = match previous {
+                Some((previous_material, material_index)) if previous_material == material => {
+                    material_index
+                }
+                _ => *self
+                    .material_index_lookup
+                    .entry(material)
+                    .or_insert_with(|| {
+                        self.materials.push(material);
+                        self.materials.len() as u32 - 1
+                    }),
+            };
+            previous = Some((material, material_index));
+            self.instance_material_indices.push(material_index);
+        }
+        self.material_ids.resize(self.materials.len(), 0);
     }
 
-    pub fn material_present_in_scene(&self, material_id: &u32) -> bool {
-        self.material_ids_present_in_scene.contains(material_id)
+    /// The materials used by at least one instance, without duplicates.
+    pub fn materials(&self) -> &[UntypedAssetId] {
+        &self.materials
+    }
+
+    /// Get the material ID for a [`crate::Material`], given its index in [`Self::materials`].
+    pub fn get_material_id(&mut self, material_index: usize) -> u32 {
+        let material_id = &mut self.material_ids[material_index];
+        if *material_id == 0 {
+            self.next_material_id += 1;
+            *material_id = self.next_material_id;
+        }
+        *material_id
     }
 
     pub fn reset(&mut self, entities: &Entities) {
@@ -186,9 +227,15 @@ impl InstanceManager {
             .values_mut()
             .for_each(|b| b.get_mut().clear());
 
+        self.any_instance_has_render_layers = false;
+        self.any_instance_is_not_shadow_caster = false;
+
+        self.materials.clear();
+        self.material_index_lookup.clear();
+        self.instance_material_indices.clear();
+        self.materials_collected = false;
+        self.material_ids.clear();
         self.next_material_id = 0;
-        self.material_id_lookup.clear();
-        self.material_ids_present_in_scene.clear();
     }
 }
 
@@ -249,17 +296,22 @@ pub fn extract_meshlet_mesh_entities(
         not_shadow_caster,
     ) in &instances_query
     {
-        // Skip instances with an unloaded MeshletMesh asset
-        // TODO: This is a semi-expensive check
-        if asset_server.is_managed(meshlet_mesh.id())
-            && !asset_server.is_loaded_with_dependencies(meshlet_mesh.id())
-        {
-            continue;
-        }
+        let (root_bvh_node, aabb, bvh_depth) = match meshlet_mesh_manager.get(meshlet_mesh.id()) {
+            // The instance's MeshletMesh asset data has already been uploaded
+            Some(uploaded) => uploaded,
+            None => {
+                // Skip instances with an unloaded MeshletMesh asset. Asking the asset server is
+                // semi-expensive, so it's only done for assets that haven't been uploaded yet.
+                if asset_server.is_managed(meshlet_mesh.id())
+                    && !asset_server.is_loaded_with_dependencies(meshlet_mesh.id())
+                {
+                    continue;
+                }
 
-        // Upload the instance's MeshletMesh asset data if not done already done
-        let (root_bvh_node, aabb, bvh_depth) =
-            meshlet_mesh_manager.queue_upload_if_needed(meshlet_mesh.id(), &mut assets);
+                // Upload the instance's MeshletMesh asset data
+                meshlet_mesh_manager.queue_upload_if_needed(meshlet_mesh.id(), &mut assets)
+            }
+        };
 
         // Add the instance's data to the instance manager
         instance_manager.add_instance(
@@ -278,24 +330,22 @@ pub fn extract_meshlet_mesh_entities(
     }
 }
 
-/// For each entity in the scene, record what material ID its material was assigned in the `prepare_material_meshlet_meshes` systems,
-/// and note that the material is used by at least one entity in the scene.
+/// For each entity in the scene, record what material ID its material was assigned in the `prepare_material_meshlet_meshes` systems.
 pub fn queue_material_meshlet_meshes(
     mut instance_manager: ResMut<InstanceManager>,
     render_material_instances: Res<RenderMaterialInstances>,
 ) {
     let instance_manager = instance_manager.deref_mut();
+    instance_manager.collect_materials(&render_material_instances);
 
-    for (i, (instance, _, _)) in instance_manager.instances.iter().enumerate() {
-        if let Some(material_instance) = render_material_instances.instances.get(instance)
-            && let Some(material_id) = instance_manager
-                .material_id_lookup
-                .get(&material_instance.asset_id)
-        {
-            instance_manager
-                .material_ids_present_in_scene
-                .insert(*material_id);
-            instance_manager.instance_material_ids.get_mut()[i] = *material_id;
+    let instance_material_ids = instance_manager.instance_material_ids.get_mut();
+    for (instance_material_id, material_index) in instance_material_ids
+        .iter_mut()
+        .zip(&instance_manager.instance_material_indices)
+    {
+        // Materials that were not assigned an ID, and instances with no material, are left as 0
+        if let Some(material_id) = instance_manager.material_ids.get(*material_index as usize) {
+            *instance_material_id = *material_id;
         }
     }
 }
