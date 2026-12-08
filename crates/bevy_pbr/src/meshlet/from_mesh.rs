@@ -287,18 +287,28 @@ fn compute_meshlets(
     position_only_vertex_remap: &[u32],
     prev_lod_data: Option<(BoundingSphere, f32)>,
 ) -> (Meshlets, Vec<TempMeshletCullData>) {
-    // For each vertex, build a list of all triangles that use it
-    let mut vertices_to_triangles = vec![Vec::new(); position_only_vertex_remap.len()];
-    for (i, index) in indices.iter().enumerate() {
-        let vertex_id = position_only_vertex_remap[*index as usize];
-        let vertex_to_triangles = &mut vertices_to_triangles[vertex_id as usize];
-        vertex_to_triangles.push(i / 3);
-    }
+    // For each vertex, build a list of all triangles that use it.
+    //
+    // This is done by sorting (vertex, triangle) pairs, rather than by keeping a list per vertex of
+    // the mesh. This function is called for every meshlet group with just that group's triangles,
+    // so anything proportional to the size of the whole mesh adds up to quadratic time.
+    let mut vertex_triangle_pairs = indices
+        .iter()
+        .enumerate()
+        .map(|(i, index)| (position_only_vertex_remap[*index as usize], i / 3))
+        .collect::<Vec<_>>();
+    vertex_triangle_pairs.sort_unstable();
 
     // For each triangle pair, count how many vertices they share
     let mut triangle_pair_to_shared_vertex_count = <HashMap<_, _>>::default();
-    for vertex_triangle_ids in vertices_to_triangles {
-        for [triangle_id1, triangle_id2] in vertex_triangle_ids.into_iter().array_combinations() {
+    for vertex_triangles in
+        vertex_triangle_pairs.chunk_by(|(vertex_id1, _), (vertex_id2, _)| vertex_id1 == vertex_id2)
+    {
+        for [triangle_id1, triangle_id2] in vertex_triangles
+            .iter()
+            .map(|(_, triangle_id)| *triangle_id)
+            .array_combinations()
+        {
             let count = triangle_pair_to_shared_vertex_count
                 .entry((
                     triangle_id1.min(triangle_id2),
