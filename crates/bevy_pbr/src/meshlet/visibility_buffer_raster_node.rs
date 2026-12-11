@@ -17,7 +17,7 @@ use bevy_render::{
 
 ///
 /// Rasterize meshlets into a depth buffer, and optional visibility buffer + material depth buffer for shading passes.
-// TODO: Each BVH level of the first culling pass still needs its own compute pass, see `cull_and_raster`
+// TODO: Reuse compute/render passes between logical passes where possible, as they're expensive
 pub fn meshlet_visibility_buffer_raster(
     world: &World,
     view: ViewQuery<(
@@ -220,7 +220,6 @@ fn cull_and_raster(
 ) {
     let rightmost_slot = resources.rightmost_slot;
 
-    // First pass: cull using the previous frame's depth pyramid, and rasterize what's left.
     let mut pass = begin_compute_pass(ctx, "meshlet_first_cull");
     clear_visibility_buffer(
         &mut pass,
@@ -262,8 +261,6 @@ fn cull_and_raster(
             0,
         );
 
-        // The queue that was just read from is written to by the BVH level after next, so its count
-        // needs clearing first. Buffers can't be cleared inside of a pass, hence the pass per level.
         drop(pass);
         ctx.command_encoder().clear_buffer(
             if ping {
@@ -313,8 +310,6 @@ fn cull_and_raster(
         camera,
     );
 
-    // Second pass: build a depth pyramid from what was just rasterized, and use it to re-test
-    // everything that the first pass culled as occluded.
     let mut pass = begin_compute_pass(ctx, "meshlet_second_cull");
     fill_counts(&mut pass, bind_groups, pipelines);
     resources.depth_pyramid.downsample_depth_with_pass(
@@ -385,7 +380,6 @@ fn cull_and_raster(
         camera,
     );
 
-    // Build the depth pyramid that the next frame's first pass culls against.
     let mut pass = begin_compute_pass(ctx, "meshlet_downsample_depth");
     fill_counts(&mut pass, bind_groups, pipelines);
     resources.depth_pyramid.downsample_depth_with_pass(

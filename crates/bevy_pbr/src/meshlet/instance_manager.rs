@@ -170,8 +170,6 @@ impl InstanceManager {
         }
         self.materials_collected = true;
 
-        // Instances are often spawned in runs that share a material,
-        // so remember the last one to skip most of the map lookups.
         let mut previous = None;
         for (instance, _, _) in &self.instances {
             let Some(material) = render_material_instances.mesh_material(*instance) else {
@@ -297,11 +295,9 @@ pub fn extract_meshlet_mesh_entities(
     ) in &instances_query
     {
         let (root_bvh_node, aabb, bvh_depth) = match meshlet_mesh_manager.get(meshlet_mesh.id()) {
-            // The instance's MeshletMesh asset data has already been uploaded
             Some(uploaded) => uploaded,
             None => {
-                // Skip instances with an unloaded MeshletMesh asset. Asking the asset server is
-                // semi-expensive, so it's only done for assets that haven't been uploaded yet.
+                // Skip instances with an unloaded MeshletMesh asset
                 if asset_server.is_managed(meshlet_mesh.id())
                     && !asset_server.is_loaded_with_dependencies(meshlet_mesh.id())
                 {
@@ -343,7 +339,6 @@ pub fn queue_material_meshlet_meshes(
         .iter_mut()
         .zip(&instance_manager.instance_material_indices)
     {
-        // Materials that were not assigned an ID, and instances with no material, are left as 0
         if let Some(material_id) = instance_manager.material_ids.get(*material_index as usize) {
             *instance_material_id = *material_id;
         }

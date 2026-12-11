@@ -64,8 +64,6 @@ impl<T: ShaderType + ShaderSize + WriteInto + PartialEq> InstanceBuffer<T> {
 
         match &self.buffer {
             Some(buffer) if buffer.size() >= size => {
-                // Find the first and last elements that changed. Any new elements past the end of
-                // what was uploaded before always need uploading.
                 let common = self.values.len().min(self.uploaded.len());
                 let changed = |(new, old): (&T, &T)| new != old;
                 let start = self.values[..common]
@@ -92,7 +90,6 @@ impl<T: ShaderType + ShaderSize + WriteInto + PartialEq> InstanceBuffer<T> {
                     );
                 }
             }
-            // There's no buffer yet, or it's too small
             _ => {
                 self.scratch.write(&self.values).unwrap();
                 self.buffer = Some(
@@ -106,7 +103,6 @@ impl<T: ShaderType + ShaderSize + WriteInto + PartialEq> InstanceBuffer<T> {
         }
         self.written_size = BufferSize::new(size);
 
-        // The buffer now holds exactly this frame's elements
         mem::swap(&mut self.values, &mut self.uploaded);
         self.values.clear();
     }

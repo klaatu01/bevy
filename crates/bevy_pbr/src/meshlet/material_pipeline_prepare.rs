@@ -69,7 +69,6 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         With<Camera3d>,
     >,
 ) {
-    // Only needed when specializing a pipeline for the first time
     let mut vertex_buffer_layout = None;
 
     instance_manager.collect_materials(&render_material_instances);
@@ -302,7 +301,6 @@ pub fn prepare_material_meshlet_meshes_prepass(
         With<Camera3d>,
     >,
 ) {
-    // Only needed when specializing a pipeline for the first time
     let mut vertex_buffer_layout = None;
 
     instance_manager.collect_materials(&render_material_instances);

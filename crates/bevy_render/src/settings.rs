@@ -132,9 +132,6 @@ impl Default for WgpuSettings {
         {
             // wgpu executes additional necessary logic during validation passes for the DX12 backend,
             // so the `VALIDATION_INDIRECT_CALL` flag should stay for DX12.
-            //
-            // DX12 only exists on Windows, but `Backends::all()` (the default) contains it on every
-            // platform, so checking `backends` alone would keep the flag everywhere.
             let may_use_dx12 = cfg!(target_os = "windows")
                 && backends.is_some_and(|backends| backends.contains(Backends::DX12));
             if !may_use_dx12 {

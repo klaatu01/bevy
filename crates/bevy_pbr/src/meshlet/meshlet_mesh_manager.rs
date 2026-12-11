@@ -52,7 +52,7 @@ impl MeshletMeshManager {
             .map(|(slices, aabb, bvh_depth)| (root_bvh_node(slices), *aabb, *bvh_depth))
     }
 
-    // Returns the index of the root BVH node, the AABB, and the depth of the BVH.
+    // Returns the index of the root BVH node, as well as the depth of the BVH.
     pub fn queue_upload_if_needed(
         &mut self,
         asset_id: AssetId<MeshletMesh>,

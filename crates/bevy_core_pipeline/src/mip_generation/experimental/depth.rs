@@ -618,8 +618,7 @@ impl ViewDepthPyramid {
             },
         );
 
-        // Create individual views for each level of the depth pyramid, unless the previous depth
-        // pyramid already has views of this same texture.
+        // Create individual views for each level of the depth pyramid.
         let depth_pyramid_mips = match previous {
             Some(previous) if previous.all_mips.id() == depth_pyramid.default_view.id() => {
                 previous.mips.clone()

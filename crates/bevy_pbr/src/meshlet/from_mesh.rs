@@ -287,11 +287,7 @@ fn compute_meshlets(
     position_only_vertex_remap: &[u32],
     prev_lod_data: Option<(BoundingSphere, f32)>,
 ) -> (Meshlets, Vec<TempMeshletCullData>) {
-    // For each vertex, build a list of all triangles that use it.
-    //
-    // This is done by sorting (vertex, triangle) pairs, rather than by keeping a list per vertex of
-    // the mesh. This function is called for every meshlet group with just that group's triangles,
-    // so anything proportional to the size of the whole mesh adds up to quadratic time.
+    // For each vertex, build a list of all triangles that use it
     let mut vertex_triangle_pairs = indices
         .iter()
         .enumerate()

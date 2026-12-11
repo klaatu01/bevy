@@ -63,7 +63,6 @@ pub struct MeshletViewBuffers {
 
 impl MeshletViewBuffers {
     fn new(render_device: &RenderDevice) -> Self {
-        // All of these need `COPY_DST` so that `ResourceManager::reset_view_buffers` can reset them.
         let count = |label: &str| {
             render_device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some(label),
@@ -575,8 +574,6 @@ impl ResourceManager {
             command_encoder.clear_buffer(count, 0, None);
         }
 
-        // The whole struct is restored rather than only the count, as remapping a 1D dispatch to 2D
-        // also writes to `y`.
         for dispatch in [
             &view_resources.second_pass_dispatch,
             &view_resources.first_bvh_cull_dispatch_front,
@@ -724,8 +721,6 @@ impl CachedBindGroup {
         }
 
         let bind_group = render_device.create_bind_group(label, layout, entries);
-        // If any of the resources can't be compared, cache nothing, so that the bind group is
-        // re-created every time.
         self.cached = entries
             .iter()
             .map(|entry| Some((entry.binding, BoundResource::new(&entry.resource)?)))
@@ -792,7 +787,6 @@ pub fn prepare_meshlet_per_frame_resources(
     render_device: Res<RenderDevice>,
     mut commands: Commands,
 ) {
-    // Free the buffers of views that no longer exist
     resource_manager
         .view_buffers
         .retain(|view_entity, _| views.contains(*view_entity));
@@ -843,8 +837,6 @@ pub fn prepare_meshlet_per_frame_resources(
                 buffer.set_label(Some("meshlet_view_instance_visibility"));
                 buffer
             });
-        // Instances are only ever hidden from a view by their render layers, or by not casting
-        // shadows. Most scenes use neither, in which case there's no need to check every instance.
         let view_layers = render_layers.unwrap_or_default();
         let may_hide_instances = instance_manager.any_instance_has_render_layers
             || !view_layers.intersects(&RenderLayers::default())
@@ -903,8 +895,6 @@ pub fn prepare_meshlet_per_frame_resources(
             },
         );
 
-        // Reuse this view's buffers from the previous frame, creating them the first time the view
-        // is seen. Their contents are reset in `meshlet_visibility_buffer_raster`.
         let MeshletViewBuffers {
             second_pass_count,
             second_pass_dispatch,
@@ -1007,7 +997,6 @@ pub fn prepare_meshlet_view_bind_groups(
     mut bind_group_caches: Local<EntityHashMap<MeshletViewBindGroupCache>>,
     mut commands: Commands,
 ) {
-    // Free the bind groups of views that no longer exist
     bind_group_caches.retain(|view_entity, _| views.contains(*view_entity));
 
     let (Some(view_uniforms), Some(previous_view_uniforms)) = (
@@ -1019,8 +1008,6 @@ pub fn prepare_meshlet_view_bind_groups(
 
     // TODO: Some of these bind groups can be reused across multiple views
     for (view_entity, view_resources) in &views {
-        // Most of what's bound stays the same from frame to frame,
-        // so each bind group is only re-created when something bound to it changes.
         let cache = bind_group_caches.entry(view_entity).or_default();
 
         let clear_visibility_buffer = cache.clear_visibility_buffer.get(
